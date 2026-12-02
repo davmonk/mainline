@@ -54,9 +54,11 @@ See the [comment by "setuid"](https://ubuntuhandbook.org/index.php/2020/08/mainl
 
 This is all true.
 
-Additionally the kernels are unsigned, and so they won't boot on a system with secure boot enabled.
+Update, December 2026: the arm64 packages do include DTBs now (7.3.7's linux-modules package has about 2000), but none for the Raspberry Pi. The kernels are built without Broadcom platform support, so they still won't boot on a Pi. BRANDING_SHORTNAME refuses to install a kernel on a Raspberry Pi when the kernel's packages have no Pi device tree.
 
-The libssl & libc issue they mention were transient issues that naturally passed as time went on and most users systems caught up, but new examples of the same kind of issue are bound to appear again from time to time as the kernel.ubuntu.com team updates their build environment ahead of most users.
+Additionally the kernels are unsigned, and so they won't boot on a system with secure boot enabled. BRANDING_SHORTNAME prints a warning before installing when Secure Boot is on.
+
+The libssl & libc issue they mention were transient issues that naturally passed as time went on and most users systems caught up, but new examples of the same kind of issue are bound to appear again from time to time as the kernel.ubuntu.com team updates their build environment ahead of most users. (For example, the linux-headers packages from 7.3.2 to at least 7.3.7 need libssl4, which Ubuntu 24.04 and 26.04 don't have.)
 
 That said, I have been running these daily for several years. I just don't need any nvidia or vmware kernel modules nor do I use secure boot.
 
@@ -203,6 +205,13 @@ To clean up the mess from trying to install with the old debianutils:
 
   Otherwise, here are some hack options you may amuse yourself with (substitute "libssl3" for whatever is actually broken for you today): [Install libssl3](../../wiki/Install-libssl3)  
   TLDR: monkey with apt configs to add beta repos and use priority settings and pinning to try to only let certain packages auto update from them, or manually download specific .deb files from the beta repos and install them with dpkg.
+
+  Before it runs dpkg, BRANDING_SHORTNAME checks each kernel's packages against the installed packages. If a dependency is missing, it says which one, and doesn't install that kernel. dpkg can't fetch a missing package, and it would install the image anyway and leave the headers unconfigured, which leaves apt broken until you fix it by hand.  
+  If only the headers have the missing dependency, `BRANDING_SHORTNAME install <version> --skip-headers` installs the kernel without its headers. DKMS modules can't be built for it then (see below).
+
+## DKMS modules (nvidia, vmware, ...)  
+  DKMS builds out-of-tree modules for each new kernel, using its headers. Many of them don't build against the newest mainline kernels.  
+  After installing a kernel, if DKMS is installed, BRANDING_SHORTNAME lists any DKMS modules that were not built for it, since they will be missing when that kernel boots. With `--skip-headers` it lists them before installing, since none can be built.
 
   See [Not Features](#not-features)
 
