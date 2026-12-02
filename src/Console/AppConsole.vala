@@ -64,6 +64,7 @@ public class AppConsole : GLib.Object {
 		//+ "  -y|--yes            " + _("Assume Yes for all prompts") + "\n"
 		//+ "  -n|--no|--dry-run   " + _("Assume No for all prompts - takes precedence over \"%s\"").printf("--yes") + "\n"
 		+ "  -n|--dry-run        " + _("Don't actually install or uninstall") + "\n"
+		+ "  --skip-headers      " + _("Install kernels without their headers packages (DKMS modules can not be built for them)") + "\n"
 		+ "  -v|--verbose [#]    " + _("Set verbosity level to #, or increment by 1") + "\n"
 		+ "  --pause             " + _("Pause and require keypress before exiting") + "\n"
 		+ "\n"
@@ -175,6 +176,10 @@ public class AppConsole : GLib.Object {
 
 				case "--pause":
 					hold_on_exit = true;
+					break;
+
+				case "--skip-headers":
+					App.skip_headers = true;
 					break;
 
 				case "--from-gui":

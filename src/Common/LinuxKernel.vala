@@ -1145,6 +1145,199 @@ public class LinuxKernel : GLib.Object, Gee.Comparable<LinuxKernel> {
 		return r;
 	}
 
+// ---------------------------------------------------------------------
+// pre-install checks
+//
+// dpkg --install can not fetch a missing dependency, and it does not undo the
+// packages it already unpacked, so a kernel with a missing dependency ends up half
+// installed: image installed, headers unconfigured, apt broken (#391, #395).
+// These checks run before dpkg and say what they find.
+
+	// installed packages, for dependency checks: name -> version
+	static Gee.HashMap<string,string> deps_installed = null;
+	// virtual packages: name -> the versions it is provided at ("" for an unversioned Provides)
+	static Gee.HashMap<string,Gee.ArrayList<string>> deps_provided = null;
+
+	// "libssl4:any (>= 4.0.0)" -> name "libssl4", op ">=", ver "4.0.0"
+	static void parse_relation(string rel, out string name, out string op, out string ver) {
+		var s = rel.strip();
+		op = "";
+		ver = "";
+		int p = s.index_of("(");
+		name = (p<0) ? s : s.substring(0,p).strip();
+		int c = name.index_of(":");
+		if (c>=0) name = name.substring(0,c);
+		if (p<0) return;
+		int e = s.index_of(")",p);
+		var inner = ((e<0) ? s.substring(p+1) : s.substring(p+1,e-p-1)).strip();
+		int i = 0;
+		while (i<inner.length && (inner[i]=='<' || inner[i]=='>' || inner[i]=='=')) i++;
+		op = inner.substring(0,i);
+		ver = inner.substring(i).strip();
+	}
+
+	static void add_provides(Gee.HashMap<string,Gee.ArrayList<string>> m, string provides) {
+		foreach (var p in provides.split(",")) {
+			string n, op, v;
+			parse_relation(p, out n, out op, out v);
+			if (n.length<1) continue;
+			if (!m.has_key(n)) m[n] = new Gee.ArrayList<string>();
+			m[n].add(op=="=" ? v : "");
+		}
+	}
+
+	// dpkg --compare-versions, with the relation operator as written in a Depends field
+	static bool version_satisfies(string have, string op, string want) {
+		string w;
+		switch (op) {
+			case "<<": w = "lt"; break;
+			case "<=":
+			case "<":  w = "le"; break; // "<" and ">" are the obsolete spellings of "<=" and ">="
+			case "=":  w = "eq"; break;
+			case ">=":
+			case ">":  w = "ge"; break;
+			case ">>": w = "gt"; break;
+			default: return false;
+		}
+		return exec_argv({"dpkg","--compare-versions",have,w,want}) == 0;
+	}
+
+	static bool relation_satisfied(string rel, Gee.HashMap<string,string> pkgs, Gee.HashMap<string,Gee.ArrayList<string>> provided) {
+		string n, op, v;
+		parse_relation(rel, out n, out op, out v);
+		if (pkgs.has_key(n) && (op=="" || version_satisfies(pkgs[n],op,v))) return true;
+		if (provided.has_key(n)) foreach (var pv in provided[n]) {
+			if (op=="" || (pv!="" && version_satisfies(pv,op,v))) return true;
+		}
+		return false;
+	}
+
+	static void load_installed_packages() {
+		deps_installed = new Gee.HashMap<string,string>();
+		deps_provided = new Gee.HashMap<string,Gee.ArrayList<string>>();
+		string? o, e;
+		if (exec_argv({"dpkg-query","--show","--showformat","${Package}\t${Version}\t${Provides}\t${db:Status-Abbrev}\n"}, out o, out e)!=0 || o==null) return;
+		foreach (var row in o.split("\n")) {
+			var x = row.split("\t");
+			// only a fully installed package satisfies a dependency
+			if (x.length!=4 || x[3].length<2 || x[3][1]!='i') continue;
+			deps_installed[x[0]] = x[1];
+			add_provides(deps_provided, x[2]);
+		}
+	}
+
+	// control fields of a .deb, with continuation lines joined
+	static Gee.HashMap<string,string>? deb_fields(string deb) {
+		string? o, e;
+		if (exec_argv({"dpkg-deb","--field",deb,"Package","Version","Provides","Pre-Depends","Depends"}, out o, out e)!=0 || o==null) return null;
+		var m = new Gee.HashMap<string,string>();
+		string key = "";
+		foreach (var l in o.split("\n")) {
+			if ((l.has_prefix(" ") || l.has_prefix("\t")) && key!="") { m[key] = m[key]+" "+l.strip(); continue; }
+			int c = l.index_of(":");
+			if (c<1) continue;
+			key = l.substring(0,c);
+			m[key] = l.substring(c+1).strip();
+		}
+		return m;
+	}
+
+	// The Pre-Depends and Depends of these .debs that neither the installed packages
+	// nor the .debs themselves satisfy, as "package: relation".
+	static string[] unmet_depends(string[] debs) {
+		if (deps_installed==null) load_installed_packages();
+		string[] unmet = {};
+		// a check that can't see the installed packages would refuse everything
+		if (deps_installed.size<1) { vprint(_("Could not list the installed packages, so dependencies were not checked"),1,stderr); return unmet; }
+		var set_pkgs = new Gee.HashMap<string,string>();
+		var set_prov = new Gee.HashMap<string,Gee.ArrayList<string>>();
+		var all_fields = new Gee.ArrayList<Gee.HashMap<string,string>>();
+		foreach (var d in debs) {
+			var f = deb_fields(d);
+			if (f==null || !f.has_key("Package")) { unmet += Path.get_basename(d)+": "+_("can not read the package"); continue; }
+			set_pkgs[f["Package"]] = f.has_key("Version") ? f["Version"] : "";
+			if (f.has_key("Provides")) add_provides(set_prov, f["Provides"]);
+			all_fields.add(f);
+		}
+		string[] keys = {"Pre-Depends","Depends"};
+		foreach (var f in all_fields) foreach (var key in keys) {
+			if (!f.has_key(key)) continue;
+			foreach (var clause in f[key].split(",")) {
+				if (clause.strip().length<1) continue;
+				bool ok = false;
+				foreach (var alt in clause.split("|")) {
+					if (relation_satisfied(alt,set_pkgs,set_prov) || relation_satisfied(alt,deps_installed,deps_provided)) { ok = true; break; }
+				}
+				if (!ok) unmet += f["Package"]+": "+clause.strip();
+			}
+		}
+		return unmet;
+	}
+
+	// release name, as in /lib/modules: linux-image-unsigned-7.3.7-070307-generic -> 7.3.7-070307-generic
+	string kernel_release() {
+		if (name.has_prefix("linux-image-unsigned-")) return name.substring(21);
+		if (name.has_prefix("linux-image-")) return name.substring(12);
+		return name;
+	}
+
+	// The DKMS modules on this system that are not built and installed for kernel release kver.
+	// "dkms status" lines: dkms 3: "nvidia/595.99.02, 7.0.0-44-generic, x86_64: installed", "nvidia/595.99.02: added"
+	//                      dkms 2: "nvidia, 595.99.02, 7.0.0-44-generic, x86_64: installed"
+	static string[] dkms_missing(string kver) {
+		string[] r = {};
+		if (Environment.find_program_in_path("dkms")==null) return r;
+		string? o, e;
+		if (exec_argv({"dkms","status"}, out o, out e)!=0 || o==null) return r;
+		var all = new Gee.ArrayList<string>();
+		var built = new Gee.ArrayList<string>();
+		foreach (var l in o.split("\n")) {
+			int c = l.last_index_of(":");
+			if (c<1) continue;
+			var id = l.substring(0,c);
+			if (id.index_of("/")<0 && id.index_of(",")<0) continue; // not a module line
+			var n = id.split(",")[0].split("/")[0].strip();
+			if (n.length<1) continue;
+			if (!all.contains(n)) all.add(n);
+			if ((id+",").index_of(", "+kver+",")>=0 && l.substring(c+1).strip().has_prefix("installed")) built.add(n);
+		}
+		foreach (var n in all) if (!built.contains(n)) r += n;
+		return r;
+	}
+
+	// efivarfs: 4 bytes of attributes, then the value, 1 = Secure Boot is enforcing
+	const string SECUREBOOT_EFIVAR = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
+
+	static bool secure_boot_enabled() {
+		var fs = FileStream.open(SECUREBOOT_EFIVAR,"rb");
+		if (fs==null) return false;
+		uint8 b[8];
+		var n = fs.read(b);
+		return n==5 && b[4]==1;
+	}
+
+	const string DT_MODEL = "/proc/device-tree/model";
+
+	static string device_model() {
+		string s;
+		try { FileUtils.get_contents(DT_MODEL, out s); }
+		catch (FileError e) { return ""; }
+		return s.strip();
+	}
+
+	// A Raspberry Pi kernel needs Broadcom platform support and a Pi device tree. The mainline
+	// builds have been made without them (7.3.7: "# CONFIG_ARCH_BCM is not set", no
+	// broadcom/bcm27*.dtb), so look for a Pi device tree in the kernel's own packages.
+	static bool has_rpi_dtb(string[] debs) {
+		foreach (var d in debs) {
+			var b = Path.get_basename(d);
+			if (!b.has_prefix("linux-modules-") && !b.has_prefix("linux-image-")) continue;
+			string? o, e;
+			if (exec_argv({"dpkg-deb","--contents",d}, out o, out e)==0 && o!=null && o.index_of("/device-tree/broadcom/bcm27")>=0) return true;
+		}
+		return false;
+	}
+
 	public static int install_vlist(string list="") {
 		return install_klist(vlist_to_klist(list));
 	}
@@ -1155,7 +1348,12 @@ public class LinuxKernel : GLib.Object, Gee.Comparable<LinuxKernel> {
 
 		if (!App.try_ppa()) return 1;
 
-		string[] flist = {};
+		var model = device_model();
+		bool on_rpi = model.has_prefix("Raspberry Pi");
+
+		string[] flist = {}; // to install
+		string[] dlist = {}; // everything downloaded, removed afterwards unless keep_debs
+		var kinst = new Gee.ArrayList<LinuxKernel>();
 		foreach (var k in klist) {
 			var v = k.version_main;
 
@@ -1179,11 +1377,48 @@ public class LinuxKernel : GLib.Object, Gee.Comparable<LinuxKernel> {
 				continue;
 			}
 
+			string[] all = {};
+			string[] nohdr = {};
+			foreach (var f in k.deb_url_list.keys) {
+				var p = k.CACHE_KDIR+"/"+f;
+				dlist += p;
+				all += p;
+				if (!f.has_prefix("linux-headers-")) nohdr += p;
+			}
+			var kfiles = App.skip_headers ? nohdr : all;
+
+			if (on_rpi && !has_rpi_dtb(kfiles)) {
+				vprint(_("%s will not boot on this %s: its packages contain no Raspberry Pi device tree").printf(v,model),1,stderr);
+				continue;
+			}
+
+			var unmet = unmet_depends(kfiles);
+			if (unmet.length>0) {
+				vprint(_("%s can not be installed, because it needs packages that are not installed, and dpkg can not fetch them:").printf(v),1,stderr);
+				foreach (var u in unmet) vprint("  "+u,1,stderr);
+				if (!App.skip_headers && unmet_depends(nohdr).length==0)
+					vprint(_("The kernel can be installed without its headers with \"%s\", but then DKMS modules can not be built for it.").printf("--skip-headers"),1,stderr);
+				continue;
+			}
+
 			vprint(_("Installing %s").printf(v));
-			foreach (var f in k.deb_url_list.keys) flist += k.CACHE_KDIR+"/"+f;
+			foreach (var f in kfiles) flist += f;
+			kinst.add(k);
 		}
 
-		if (flist.length==0) { vprint(_("Install: no installable kernels specified")); return 1; }
+		if (flist.length==0) {
+			if (!App.keep_debs) foreach (var f in dlist) rm(f);
+			vprint(_("Install: no installable kernels specified"));
+			return 1;
+		}
+
+		if (secure_boot_enabled())
+			vprint(_("Secure Boot is enabled, and these kernels are not signed. The computer will not boot them unless you sign them yourself (see \"Secure Boot\" in the README)."),1,stderr);
+
+		if (App.skip_headers) foreach (var k in kinst) {
+			var m = dkms_missing(k.kernel_release());
+			if (m.length>0) vprint(_("Without headers, these DKMS modules will not be built for %s: %s").printf(k.kernel_release(),string.joinv(", ",m)),1,stderr);
+		}
 
 		string cmd = "";
 		foreach (var f in flist) { cmd += " '"+f+"'"; }
@@ -1191,7 +1426,14 @@ public class LinuxKernel : GLib.Object, Gee.Comparable<LinuxKernel> {
 		vprint(cmd,2);
 		if (!ask()) return 1;
 		var r = posix_system(cmd);
-		if (!App.keep_debs) foreach (var f in flist) rm(f);
+		if (!App.keep_debs) foreach (var f in dlist) rm(f);
+
+		// dpkg runs dkms from the kernel's install hooks, so by now every module that could be built has been
+		if (r==0 && !App.skip_headers) foreach (var k in kinst) {
+			var m = dkms_missing(k.kernel_release());
+			if (m.length>0) vprint(_("Warning: these DKMS modules were not built for %s, so they will be missing when it boots: %s").printf(k.kernel_release(),string.joinv(", ",m)),1,stderr);
+		}
+
 		return r;
 	}
 

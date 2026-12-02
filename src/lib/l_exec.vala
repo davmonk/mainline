@@ -24,6 +24,21 @@ namespace l_exec {
 		return r;
 	}
 
+	// blocking exec of an argv array, without a shell, so no argument needs quoting
+	public int exec_argv(string[] argv, out string? std_out = null, out string? std_err = null) {
+		vprint("exec_argv("+string.joinv(" ",argv)+")",3);
+		std_out = null;
+		std_err = null;
+		int r = 1;
+		int ws = 0;
+		try {
+			Process.spawn_sync(null, argv, null, SpawnFlags.SEARCH_PATH, null, out std_out, out std_err, out ws);
+			r = Process.if_exited(ws) ? Process.exit_status(ws) : 1;
+		}
+		catch (SpawnError e) { vprint(e.message,2,stderr); }
+		return r;
+	}
+
 	// non-blocking exec
 	public void exec_async(string cmd) {
 		vprint("exec_async("+cmd+")",3);

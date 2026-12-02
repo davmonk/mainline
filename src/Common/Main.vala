@@ -179,6 +179,7 @@ public class Main : Application {
 	public bool yes_mode = true;
 	public bool no_mode = false;
 	public bool gui_mode = false;
+	public bool skip_headers = false; // install a kernel without its linux-headers packages
 
 	// config
 	public string ppa_uri              = DEFAULT_PPA_URI;
